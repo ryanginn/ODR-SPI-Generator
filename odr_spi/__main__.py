@@ -61,7 +61,7 @@ def serve(cfg):
 
     server = wsgi.Server((cfg["bind"], cfg["port"]), app, numthreads=16, request_queue_size=64,
                          server_name="odr-spi-generator")
-    server.max_request_body_size = 40 * 1024 * 1024
+    server.max_request_body_size = 100 * 1024 * 1024
     if cfg.get("tls_cert") and cfg.get("tls_key"):
         from cheroot.ssl.builtin import BuiltinSSLAdapter
         server.ssl_adapter = BuiltinSSLAdapter(cfg["tls_cert"], cfg["tls_key"])

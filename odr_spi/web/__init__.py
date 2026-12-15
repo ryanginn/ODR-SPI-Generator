@@ -86,7 +86,7 @@ def json_body():
 
 def create_app(cfg):
     app = Flask(__name__, static_folder=None)
-    app.config.update(MAX_CONTENT_LENGTH=40 * 1024 * 1024, JSON_SORT_KEYS=False)
+    app.config.update(MAX_CONTENT_LENGTH=100 * 1024 * 1024, JSON_SORT_KEYS=False)
     app.secret_key = secrets.token_bytes(32)  # unused (server-side sessions), set for safety
     app.config["ODR_CFG"] = cfg
 

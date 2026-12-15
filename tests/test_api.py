@@ -398,6 +398,117 @@ class ApiTest(unittest.TestCase):
         self.assertIn(bytes([0x2D, 19, 0x80, 17]) + b"fm:6e1.6209.10620", body)  # gcc = first PI digit 6 + ECC e1
         self.assertTrue(only_fm)
 
+    def _seed_station_setup(self):
+        out = os.path.join(self.dir, "spi.dat")
+        self.call("put", "/api/settings", {"output_path": out, "bitrate": 24, "mux_name": "North"})
+        self.call("put", "/api/ensemble", {"ecc": "e2", "eid": "fe0a", "short_name": "Shet", "medium_name": "ShetDAB"})
+        sid = self.call("post", "/api/services", {"medium_name": "Radio One", "short_name": "R1",
+                                                  "bearers": [{"sid": "f491", "ecc": "e2"},
+                                                              {"type": "fm", "pi": "2491", "freq": "99.7"}]})[1]["id"]
+        self.call("post", f"/api/logos/{sid}/32x32/upload", data={"file": (io.BytesIO(png(32, 32)), "a.png")})
+        self.call("post", f"/api/logos/0/320x240/upload", data={"file": (io.BytesIO(png(320, 240, (0, 90, 0, 255))), "e.png")})
+        self.call("post", f"/api/services/{sid}/programmes", {"kind": "weekly", "days": 31, "start_time": "07:00",
+                                                              "duration": 60, "title": "Breakfast"})
+        tpl = next(t for t in self.call("get", "/api/feed-templates")[1] if t["name"] == "Coast FM")
+        self.call("put", f"/api/feed-templates/{tpl['id']}", {"definition": dict(tpl["definition"], name="Coast FM edited")})
+        self.call("put", f"/api/services/{sid}/epg", {"epg_enabled": True, "epg_feed_type": f"tpl:{tpl['id']}",
+                                                      "epg_feed_url": "https://example.com/s.json"})
+        self.call("post", "/api/users", {"username": "owner9", "role": "station", "password": "owner nine pass",
+                                         "services": [sid]})
+        return sid
+
+    def _export(self, users):
+        r = self.c.get("/api/backup" + ("?users=1" if users else ""), headers={"X-Requested-With": "odr-spi"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r.headers["Content-Disposition"])
+        return r.data
+
+    def test_backup_roundtrip_to_fresh_install(self):
+        self.login_admin()
+        self._seed_station_setup()
+        zipped = self._export(users=True)
+        import zipfile
+        names = zipfile.ZipFile(io.BytesIO(zipped)).namelist()
+        self.assertIn("config.json", names)
+        self.assertEqual(sum(n.startswith("media/") for n in names), 2)
+        # a brand-new install
+        db._local.conn.close(); db._local.conn = None
+        self.cfg = dict(self.cfg, data_dir=os.path.join(self.dir, "data2"))
+        cli.init(self.cfg)
+        self.token = cli.setup_token(self.cfg)
+        self.app = create_app(self.cfg); self.c = self.app.test_client(); self.csrf = None
+        self.login_admin()
+        st, info = self.call("post", "/api/backup/inspect", data={"file": (io.BytesIO(zipped), "b.zip")})
+        self.assertEqual(st, 200, info)
+        self.assertEqual((info["stations"], info["logos"], info["programmes"], info["users"], info["matching"]),
+                         (1, 2, 1, 2, 0))
+        st, res = self.call("post", f"/api/backup/{info['id']}/restore", {"mode": "replace", "include_users": True})
+        self.assertEqual(st, 200, res)
+        self.assertIn("rian already exists", " ".join(res["warnings"]))  # the signed-in admin is never overwritten
+        svc = self.call("get", "/api/services")[1][0]
+        self.assertEqual(svc["bearers"][1], {"type": "fm", "ecc": "", "pi": "2491", "freq": "99.7"})
+        self.assertEqual(len(svc["logos"]), 1)
+        self.assertEqual(svc["owners"], ["owner9"])
+        tpl = next(t for t in self.call("get", "/api/feed-templates")[1] if t["name"] == "Coast FM edited")
+        self.assertEqual(svc["epg_feed_type"], f"tpl:{tpl['id']}")  # template re-linked by name
+        self.assertEqual(self.call("get", "/api/ensemble")[1]["ensemble"]["eid"], "fe0a")
+        self.assertEqual(len(self.call("get", "/api/ensemble")[1]["logos"]), 1)
+        s = self.call("get", "/api/settings")[1]
+        self.assertEqual((s["bitrate"], s["mux_name"]), (24, "North"))
+        oc = self.app.test_client()  # the restored station owner can sign in with their old password
+        self.assertEqual(self.call("post", "/api/login", {"username": "owner9", "password": "owner nine pass"},
+                                   client=oc, csrf="")[0], 200)
+        self.assertEqual(build.run("test", None, apply_changes=True, refresh=False) > 0, True)
+
+    def test_backup_merge_and_users_opt_in(self):
+        self.login_admin()
+        sid = self._seed_station_setup()
+        zipped = self._export(users=False)
+        self.assertNotIn(b"pw_hash", __import__("zipfile").ZipFile(io.BytesIO(zipped)).read("config.json"))
+        self.call("patch", f"/api/services/{sid}", {"medium_name": "Changed"})
+        self.call("post", "/api/services", {"medium_name": "Local only", "short_name": "Local"})
+        info = self.call("post", "/api/backup/inspect", data={"file": (io.BytesIO(zipped), "b.zip")})[1]
+        self.assertEqual(info["matching"], 1)
+        st, res = self.call("post", f"/api/backup/{info['id']}/restore", {"mode": "merge"})
+        self.assertEqual((st, res["created"], res["updated"]), (200, 0, 1), res)
+        names = sorted(s["medium_name"] for s in self.call("get", "/api/services")[1])
+        self.assertEqual(names, ["Local only", "Radio One"])  # merge keeps stations not in the backup
+
+    def test_backup_rejects_hostile_zips(self):
+        import hashlib, zipfile
+        self.login_admin()
+        def zipped(entries):
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, "w") as z:
+                for name, data in entries:
+                    z.writestr(name, data)
+            return b.getvalue()
+        cfg = json.dumps({"format": 1, "services": []})
+        good_png = png(32, 32)
+        h = hashlib.sha256(good_png).hexdigest()
+        cases = {
+            "not a zip": b"PK no",
+            "no config": zipped([("x.txt", "hi")]),
+            "bad format": zipped([("config.json", json.dumps({"format": 99}))]),
+            "checksum": zipped([("config.json", cfg), ("media/" + "0" * 64 + ".png", good_png)]),
+            "fake image": zipped([("config.json", cfg), ("media/" + hashlib.sha256(b"<svg/>").hexdigest() + ".png", b"<svg/>")]),
+            "too big": zipped([("config.json", cfg), ("media/" + "1" * 64 + ".png", b"\0" * (3 * 1024 * 1024))]),
+            "bad station": zipped([("config.json", json.dumps({"format": 1, "services": [{"medium_name": "x" * 99, "short_name": "x"}]}))]),
+        }
+        for label, blob in cases.items():
+            st, body = self.call("post", "/api/backup/inspect", data={"file": (io.BytesIO(blob), "b.zip")})
+            self.assertEqual(st, 400, (label, body))
+        # unexpected members (path traversal) are ignored, never written anywhere
+        st, body = self.call("post", "/api/backup/inspect", data={"file": (io.BytesIO(zipped(
+            [("config.json", cfg), ("../../etc/evil", "x"), ("media/" + h + ".png", good_png)])), "b.zip")})
+        self.assertEqual(st, 200, body)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "etc")))
+        # editors cannot export or restore
+        self.call("post", "/api/users", {"username": "ed2", "role": "editor", "password": "editor password 1"})
+        ec = self.app.test_client()
+        self.call("post", "/api/login", {"username": "ed2", "password": "editor password 1"}, client=ec, csrf="")
+        self.assertEqual(ec.get("/api/backup").status_code, 403)
+
     def test_login_lockout(self):
         self.login_admin()
         c2 = self.app.test_client()

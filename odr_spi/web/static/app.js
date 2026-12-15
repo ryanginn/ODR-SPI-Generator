@@ -1605,7 +1605,53 @@ async function pageSettings(root) {
         card("EPG", "Programme information sent in the carousel.", field("Days ahead", days, { hint: "0 disables EPG for all stations. Each day adds data to the carousel." }), field("Timezone", tz, { hint: "Used for schedules and the daily refresh time." }), tzList),
         card("Security", "Network access and sessions.", priv.el, h("div", { class: "small muted" }, "Leave off unless your logos are served from your own LAN - it stops users probing internal services through URL fetching."),
           field("Session length (hours)", sess))),
-      updatesCard(), creditsCard()));
+      backupCard(), updatesCard(), creditsCard()));
+}
+
+function backupCard() {
+  const withUsers = toggle("Include user accounts (password hashes - keep the file safe)", false);
+  const dl = h("a", { class: "btn primary", href: "/api/backup", download: "" }, icon("import"), "Download backup");
+  withUsers.box.addEventListener("change", () => { dl.href = withUsers.box.checked ? "/api/backup?users=1" : "/api/backup"; });
+  const file = h("input", { type: "file", accept: ".zip,application/zip" });
+  const result = h("div", { class: "stack" });
+  const inspect = async () => {
+    if (!file.files[0]) return toast("Choose a backup .zip first.", "error");
+    const fd = new FormData(); fd.append("file", file.files[0]);
+    clear(result).appendChild(h("div", { class: "row muted" }, h("span", { class: "spin" }), "Checking the backup…"));
+    let info;
+    try { info = await api("POST", "/api/backup/inspect", fd, { form: true, quiet: true }); }
+    catch (e) { clear(result).appendChild(h("div", { class: "banner red" }, icon("alert"), e.message)); return; }
+    const mode = sel("merge", [["merge", "Merge - update stations with the same SId, add the rest, keep everything else"],
+      ["replace", "Replace - stations, logos, EPG and templates all come from the backup"]]);
+    const users = toggle(`Also restore ${info.users} user account(s) (existing usernames are never changed)`, false);
+    clear(result);
+    put(result,
+      h("dl", { class: "kv" },
+        h("dt", null, "From"), h("dd", null, `version ${info.version || "?"}, exported ${info.exported_at || "?"}`),
+        h("dt", null, "Ensemble"), h("dd", null, info.ensemble ? `${info.ensemble.medium_name} (ECC ${info.ensemble.ecc.toUpperCase()} · EId ${info.ensemble.eid.toUpperCase()})` : "—"),
+        h("dt", null, "Contents"), h("dd", null, `${info.stations} station(s) (${info.matching} already here), ${info.logos} logo(s), ${info.programmes} programme(s), ${info.templates} EPG template(s)`)),
+      info.warnings.length ? h("div", { class: "banner amber" }, icon("alert"), h("div", null, h("b", null, "Notes"), h("ul", null, info.warnings.map((w) => h("li", null, w))))) : null,
+      field("How to restore", mode), info.users ? users.el : null,
+      h("div", { class: "small muted" }, "Settings and the ensemble are taken from the backup. Nothing goes on air until you click Apply."),
+      h("div", null, btn("Restore", { cls: "primary", icon: "upload", onclick: async () => {
+        if (mode.value === "replace" && !(await confirmDialog("Replace removes every station, logo, EPG entry and template here and loads the backup's instead.", { danger: true, okText: "Replace" }))) return;
+        try {
+          const r = await api("POST", `/api/backup/${info.id}/restore`, { mode: mode.value, include_users: users.box.checked });
+          toast(`Restored: ${r.created} station(s) added, ${r.updated} updated, ${r.templates} template(s). Click Apply to publish.` +
+            (r.warnings.length ? `\n${r.warnings.join("\n")}` : ""), "ok");
+          const st = await api("GET", "/api/state");
+          S.muxName = st.mux_name || ""; setTitle(); renderShell();
+          location.hash = "#/stations";
+        } catch (e) { /* toasted */ }
+      } })));
+  };
+  return h("div", { class: "card" }, h("div", { class: "card-head" }, h("div", null, h("h2", null, "Backup & restore"),
+    h("p", null, "One zip with the ensemble, stations, logos, EPG, templates and settings - to move to a new server or keep a copy."))),
+  h("div", { class: "card-body stack" },
+    h("div", { class: "row wrap" }, dl, withUsers.el),
+    h("div", { class: "section-gap" }),
+    field("Restore from a backup", h("div", { class: "row" }, file, btn("Check backup", { icon: "search", onclick: inspect }))),
+    result));
 }
 
 // Packet size for a bitrate: the largest DAB packet that fits a whole number of

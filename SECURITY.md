@@ -24,6 +24,13 @@
 - **SQL**: every query is parameterised. Column names come only from fixed server-side lists.
 - **Service**: runs as an unprivileged user, never root. The systemd sandbox has no capabilities, `NoNewPrivileges`, `ProtectSystem=full`, `PrivateTmp`/`PrivateDevices`, a syscall filter and `MemoryDenyWriteExecute`. `systemd-analyze security` exposure is 1.9 ("OK").
 - **EPG API templates**: templates are declarative JSON, made of field paths, a fixed set of day tokens and enumerated options. They are validated on save, and nothing in them is evaluated. Responses are parsed as JSON only, with size and item limits. Only editors can create, change or test templates. Station owners can only pick one for their own stations.
+- **Backups**: only admins can export or restore. An uploaded backup is treated as untrusted:
+  - Archive limits: member count and unpacked size are capped, and actual decompressed bytes are counted rather than trusting the declared size.
+  - Member names: only `config.json` and `media/<sha256>.png|jpg` are read, and nothing is ever written to disk by an archive member's name.
+  - Images: every image must decode as the declared format and match the SHA-256 in its name.
+  - Fields: every field goes through the same validators as the web forms. All of it is checked before anything is written.
+  - Accounts: user accounts are restored only when chosen, and existing usernames are never overwritten.
+  Backups that include accounts contain password hashes.
 - **One-click updates**: the web service never updates itself. An admin's click writes a request file that holds only `check` or `apply`. A root-owned systemd path unit then runs the updater, which pulls from the git source and branch recorded in root-owned `/etc/odr-spi-generator/update.conf` at install time. The request file is never followed if it is a symlink, and status is written to a separate root-owned directory. A compromised web service can therefore start an update but cannot choose what gets installed. Updating does run the fetched `install.sh` as root, so only install from a repository you control.
 - **Audit log**: logins, failures and every change, with user and IP address.
 
