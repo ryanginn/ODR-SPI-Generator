@@ -61,6 +61,17 @@ Installation complete.
 4. **Mux config**: copy the example entries into your odr-dabmux config.
 5. **Add stations**: import a legacy SPI XML, import your mux services, or add stations by hand. Then click **Apply**.
 
+### Backup & restore
+
+*Settings → Backup & restore* (admins) downloads one `.zip` with the ensemble, every station (names, DAB/FM bearers, descriptions, genres, logos, EPG programmes and feed settings), the EPG templates and the settings. Tick *Include user accounts* to add accounts too; that includes password hashes, so keep such a file private.
+
+To restore, choose the zip and click **Check backup**. You get a summary first, including how many stations already exist here. Then pick:
+
+- **Merge**: stations with the same primary SId are updated, the rest are added, and stations that aren't in the backup are kept.
+- **Replace**: stations, logos, EPG and templates are all replaced by the backup's.
+
+Settings and the ensemble always come from the backup. The exception is an output path that doesn't exist on the new server, which is kept as it is. Existing user accounts are never overwritten. Nothing goes on air until you click **Apply**. This is also the way to move to a new server: export on the old one, set up the new one, and restore.
+
 ### Upgrade / uninstall
 
 When installed from a git checkout, admins can update from **Settings → Updates**. *Check for updates* compares the installed commit with the branch you installed from, and *Update now* downloads and installs it. Configuration, data and the SPI output file are kept, and the page reconnects after the service restarts. The same works from a shell:

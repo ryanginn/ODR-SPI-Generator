@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta
 
 from flask import Blueprint, current_app, g, jsonify, make_response, request, send_file
 
-from .. import __version__, build, db, epg, feed_templates, fetch, importers, media, scheduler, security
+from .. import __version__, backup, build, db, epg, feed_templates, fetch, importers, media, scheduler, security
 from ..encoder import spi_binary
 from . import (ALL_SERVICE_FIELDS, COOKIE, STATION_FIELDS, ApiError, allowed_service_ids, audit, can_apply,
                check_service_access, client_ip, current_user, is_editor, json_body, require)
@@ -409,19 +409,22 @@ def get_ensemble():
 @bp.put("/api/ensemble")
 @require("editor")
 def put_ensemble():
-    data = json_body()
+    ens = _ensemble_fields(json_body())
+    db.set_setting("ensemble", ens)
+    db.mark_dirty()
+    audit("ensemble.update", f"{ens['ecc']}.{ens['eid']}", ens)
+    return jsonify(ok=True)
+
+
+def _ensemble_fields(data):
     ecc = _str(data, "ecc", 4, True, "ECC").lower().removeprefix("0x")
     eid = _str(data, "eid", 6, True, "EId").lower().removeprefix("0x")
     if not HEX(2).match(ecc):
         raise ApiError("ECC must be 2 hex digits, e.g. e1.")
     if not HEX(4).match(eid):
         raise ApiError("EId must be 4 hex digits, e.g. c185.")
-    ens = {"ecc": ecc, "eid": eid, "short_name": _str(data, "short_name", 8, True, "Short label"),
-           "medium_name": _str(data, "medium_name", 16, True, "Label")}
-    db.set_setting("ensemble", ens)
-    db.mark_dirty()
-    audit("ensemble.update", f"{ecc}.{eid}", ens)
-    return jsonify(ok=True)
+    return {"ecc": ecc, "eid": eid, "short_name": _str(data, "short_name", 8, True, "Short label"),
+            "medium_name": _str(data, "medium_name", 16, True, "Label")}
 
 
 # --- services -----------------------------------------------------------------------------
@@ -937,7 +940,18 @@ def get_settings():
 @bp.put("/api/settings")
 @require("admin")
 def put_settings():
-    data = json_body()
+    out = _settings_fields(json_body())
+    for k, v in out.items():
+        db.set_setting(k, v)
+    if set(out) & {"output_path", "bitrate", "packet_address", "datagroup_mode", "write_mode", "epg_days", "optimise_logos",
+                   "timezone"}:
+        db.mark_dirty()
+    scheduler.wake()
+    audit("settings.update", "", out)
+    return jsonify(ok=True)
+
+
+def _settings_fields(data):
     out = {}
     if "output_path" in data:
         p = _str(data, "output_path", 1024, True, "Output path")
@@ -984,14 +998,7 @@ def put_settings():
         out["session_hours"] = _int(data, "session_hours", 1, 168, "Session length")
     if "mux" in data:
         out["mux"] = _mux_fields(data["mux"])
-    for k, v in out.items():
-        db.set_setting(k, v)
-    if set(out) & {"output_path", "bitrate", "packet_address", "datagroup_mode", "write_mode", "epg_days", "optimise_logos",
-                   "timezone"}:
-        db.mark_dirty()
-    scheduler.wake()
-    audit("settings.update", "", out)
-    return jsonify(ok=True)
+    return out
 
 
 def _mux_fields(m):
@@ -1520,6 +1527,226 @@ def request_update():
         f.write(action)
     audit("update." + action)
     return jsonify(ok=True)
+
+
+# --- backup & restore (admin) -------------------------------------------------------------
+
+@bp.get("/api/backup")
+@require("admin")
+def export_backup():
+    include_users = request.args.get("users") == "1"
+    data, filename = backup.export_zip(include_users)
+    audit("backup.export", filename, {"users": include_users, "bytes": len(data)})
+    resp = make_response(data)
+    resp.headers["Content-Type"] = "application/zip"
+    resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return resp
+
+
+def _restore_plan(config, files, include_users):
+    """Validate a backup completely, before anything is written. Returns the
+    normalised records and a list of warnings."""
+    warnings = []
+
+    def check(fn, what):
+        try:
+            return fn()
+        except (ApiError, feed_templates.TemplateError) as e:
+            raise ApiError(f"{what}: {e}")
+
+    settings = {}
+    raw_settings = {k: v for k, v in (config.get("settings") or {}).items() if k in backup.SETTING_KEYS}
+    out_path = raw_settings.pop("output_path", None)
+    settings = check(lambda: _settings_fields(raw_settings), "Settings")
+    if out_path:
+        try:
+            settings.update(_settings_fields({"output_path": out_path}))
+        except ApiError as e:
+            warnings.append(f"Output path {out_path!r} kept as it is on this server: {e}")
+    ensemble = check(lambda: _ensemble_fields(config["ensemble"]), "Ensemble") if config.get("ensemble") else None
+
+    templates = []
+    for d in config.get("feed_templates", []):
+        templates.append(check(lambda: feed_templates.validate(d), f"EPG template {d.get('name') if isinstance(d, dict) else '?'}"))
+    template_names = {t["name"].lower() for t in templates} | {
+        r["name"].lower() for r in db.q("SELECT name FROM feed_templates")}
+
+    def logos(items, owner):
+        out = []
+        for l in (items or [])[:50]:
+            if not isinstance(l, dict):
+                continue
+            w, h = _int(l, "width", 1, 2000, "Logo width"), _int(l, "height", 1, 2000, "Logo height")
+            source, name = l.get("source"), l.get("file") or ""
+            if source not in ("upload", "url"):
+                continue
+            if name and name not in files:
+                warnings.append(f"{owner}: {w}x{h} logo image missing from the backup")
+                name = ""
+            if source == "upload" and not name:
+                continue
+            url = _url(l.get("url"), "Logo URL") if source == "url" else ""
+            if source == "url" and not url:
+                continue
+            mime = "image/png" if name.endswith(".png") else "image/jpeg"
+            out.append({"width": w, "height": h, "source": source, "url": url, "file": name,
+                        "mime": mime if name else "", "size": len(files[name]) if name else 0})
+        return out
+
+    services = []
+    for i, s in enumerate(config.get("services", [])):
+        if not isinstance(s, dict):
+            continue
+        label = s.get("medium_name") or f"station {i + 1}"
+        core = {k: s.get(k) for k in ("short_name", "medium_name", "long_name", "short_description",
+                                       "long_description", "website", "genres", "bearers", "enabled", "sort")
+                if k in s}
+        fields = check(lambda: _service_fields(core, ALL_SERVICE_FIELDS), f"Station {label}")
+        ftype = s.get("epg_feed_type") or "xmltv"
+        tpl = (s.get("epg_feed_template") or "") if ftype == "template" else ""
+        if ftype == "template" and tpl.lower() not in template_names:
+            warnings.append(f"{label}: EPG template {tpl!r} not found - feed switched off")
+            ftype, tpl = "xmltv", ""
+        elif ftype not in ("xmltv", "spi", "template"):
+            ftype = "xmltv"
+        epg_fields = {
+            "epg_enabled": 1 if s.get("epg_enabled") else 0,
+            "epg_feed_url": check(lambda: _url(s.get("epg_feed_url"), "Feed URL"), f"Station {label}"),
+            "epg_feed_channel": check(lambda: _str(s, "epg_feed_channel", 128), f"Station {label}"),
+            "epg_feed_type": ftype,
+        }
+        programmes = [check(lambda: _programme_fields(p), f"{label}: programme {p.get('title') if isinstance(p, dict) else '?'}")
+                      for p in (s.get("programmes") or [])[:2000] if isinstance(p, dict)]
+        owners = [o for o in (s.get("owners") or []) if isinstance(o, str) and USERNAME_RE.match(o)]
+        services.append({"label": label, "fields": fields, "epg": epg_fields, "template": tpl,
+                         "logos": logos(s.get("logos"), label), "programmes": programmes, "owners": owners,
+                         "sid": _primary_sid(json.loads(fields.get("bearers", "[]")))})
+
+    users = []
+    if include_users:
+        for u in config.get("users") or []:
+            if not isinstance(u, dict):
+                continue
+            name, pw, role = u.get("username"), u.get("pw_hash"), u.get("role")
+            if not (isinstance(name, str) and USERNAME_RE.match(name) and role in ("admin", "editor", "station")
+                    and isinstance(pw, str) and re.fullmatch(r"scrypt\$\d+\$\d+\$\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+", pw)):
+                warnings.append(f"User {str(name)[:64]!r} skipped: invalid account data")
+                continue
+            users.append({"username": name, "display_name": str(u.get("display_name") or "")[:64], "role": role,
+                          "can_apply": 1 if u.get("can_apply") else 0, "disabled": 1 if u.get("disabled") else 0,
+                          "pw_hash": pw})
+    return {"settings": settings, "ensemble": ensemble, "ensemble_logos": logos(config.get("ensemble_logos"), "Ensemble"),
+            "templates": templates, "services": services, "users": users}, warnings
+
+
+@bp.post("/api/backup/inspect")
+@require("admin")
+def inspect_backup():
+    f = request.files.get("file")
+    if not f:
+        raise ApiError("Choose a backup .zip file.")
+    raw = f.read(100 * 1024 * 1024 + 1)
+    try:
+        config, files = backup.read_zip(raw)
+    except backup.BackupError as e:
+        raise ApiError(str(e))
+    plan, warnings = _restore_plan(config, files, include_users=True)  # validates everything up front
+    existing = {_primary_sid(json.loads(r["bearers"])) for r in db.q("SELECT bearers FROM services")} - {None}
+    iid = _new_import("backup", {"config": config, "files": files})
+    return jsonify(id=iid, version=config.get("version"), exported_at=config.get("exported_at"),
+                   ensemble=plan["ensemble"], stations=len(plan["services"]),
+                   matching=sum(1 for s in plan["services"] if s["sid"] in existing),
+                   logos=sum(len(s["logos"]) for s in plan["services"]) + len(plan["ensemble_logos"]),
+                   programmes=sum(len(s["programmes"]) for s in plan["services"]),
+                   templates=len(plan["templates"]), users=len(plan["users"]),
+                   settings=sorted(plan["settings"]), warnings=warnings)
+
+
+@bp.post("/api/backup/<iid>/restore")
+@require("admin")
+def restore_backup(iid):
+    imp = _get_import(iid)
+    if imp["kind"] != "backup":
+        raise ApiError("Not a backup upload.", 400)
+    data = json_body()
+    mode = data.get("mode")
+    if mode not in ("merge", "replace"):
+        raise ApiError("Choose merge or replace.")
+    files = imp["parsed"]["files"]
+    plan, warnings = _restore_plan(imp["parsed"]["config"], files, include_users=bool(data.get("include_users")))
+    for name, blob in files.items():  # content-addressed: storing is harmless even if unused
+        media.store(blob, "image/png" if name.endswith(".png") else "image/jpeg")
+    now = time.time()
+    created = updated = 0
+    with db.transaction():
+        for k, v in plan["settings"].items():
+            db.set_setting(k, v)
+        if plan["ensemble"]:
+            db.set_setting("ensemble", plan["ensemble"])
+        if mode == "replace":
+            db.x("DELETE FROM logos")
+            db.x("DELETE FROM services")
+            db.x("DELETE FROM feed_templates")
+        for t in plan["templates"]:
+            row = db.q1("SELECT id FROM feed_templates WHERE name = ?", (t["name"],))
+            if row:
+                db.x("UPDATE feed_templates SET definition = ?, updated_at = ? WHERE id = ?",
+                     (json.dumps(t), now, row["id"]))
+            else:
+                db.x("INSERT INTO feed_templates(name, definition, sample, created_at, updated_at) VALUES (?,?,0,?,?)",
+                     (t["name"], json.dumps(t), now, now))
+        tpl_ids = {r["name"].lower(): r["id"] for r in db.q("SELECT id, name FROM feed_templates")}
+        for u in plan["users"]:
+            if db.q1("SELECT id FROM users WHERE username = ?", (u["username"],)):
+                warnings.append(f"User {u['username']} already exists here - kept unchanged")
+                continue
+            db.x("INSERT INTO users(username, display_name, pw_hash, role, can_apply, disabled, created_at) "
+                 "VALUES (?,?,?,?,?,?,?)", (u["username"], u["display_name"], u["pw_hash"], u["role"],
+                                           u["can_apply"], u["disabled"], now))
+        existing = {}
+        for r in db.q("SELECT id, bearers FROM services"):
+            sid = _primary_sid(json.loads(r["bearers"]))
+            if sid:
+                existing[sid] = r["id"]
+        for s in plan["services"]:
+            row = dict(s["fields"], **s["epg"])
+            if s["template"]:
+                row["epg_feed_type"] = f"tpl:{tpl_ids[s['template'].lower()]}"
+            sid = existing.get(s["sid"]) if s["sid"] else None
+            if sid:
+                row["updated_at"] = now
+                db.x(f"UPDATE services SET {', '.join(k + ' = ?' for k in row)} WHERE id = ?", (*row.values(), sid))
+                db.x("DELETE FROM logos WHERE owner_id = ?", (sid,))
+                db.x("DELETE FROM programmes WHERE service_id = ?", (sid,))
+                updated += 1
+            else:
+                row.update(created_at=now, updated_at=now)
+                sid = db.x(f"INSERT INTO services({','.join(row)}) VALUES ({','.join('?' * len(row))})",
+                           tuple(row.values())).lastrowid
+                created += 1
+            for l in s["logos"]:
+                _upsert_logo(sid, l["width"], l["height"], source=l["source"], url=l["url"], file=l["file"],
+                             mime=l["mime"], size=l["size"], fetch_status="ok" if l["file"] else "",
+                             fetch_error="", fetched_at=now if l["file"] else None)
+            for p in s["programmes"]:
+                p = dict(p, service_id=sid, created_at=now, updated_at=now)
+                db.x(f"INSERT INTO programmes({','.join(p)}) VALUES ({','.join('?' * len(p))})", tuple(p.values()))
+            for owner in s["owners"]:
+                u = db.q1("SELECT id FROM users WHERE username = ?", (owner,))
+                if u:
+                    db.x("INSERT OR IGNORE INTO user_services(user_id, service_id) VALUES (?, ?)", (u["id"], sid))
+        if plan["ensemble_logos"]:
+            db.x("DELETE FROM logos WHERE owner_id = 0")
+            for l in plan["ensemble_logos"]:
+                _upsert_logo(0, l["width"], l["height"], source=l["source"], url=l["url"], file=l["file"],
+                             mime=l["mime"], size=l["size"], fetch_status="ok" if l["file"] else "",
+                             fetch_error="", fetched_at=now if l["file"] else None)
+    db.mark_dirty()
+    scheduler.wake()
+    with _imports_lock:
+        _imports.pop(iid, None)
+    audit("backup.restore", mode, {"created": created, "updated": updated, "users": len(plan["users"])})
+    return jsonify(created=created, updated=updated, templates=len(plan["templates"]), warnings=warnings)
 
 
 # --- audit --------------------------------------------------------------------------------
